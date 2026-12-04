@@ -1,0 +1,76 @@
+"""Integration checks for explicit stream selection and media timestamps."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+
+import subextract
+
+
+class MediaTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.ffmpeg = subextract.executable("ffmpeg")
+            subextract.executable("ffprobe")
+        except subextract.UserError as error:
+            raise unittest.SkipTest(str(error)) from error
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.folder = Path(work.name)
+        first = self.folder / "first.srt"
+        second = self.folder / "second.srt"
+        first.write_text("1\n00:00:01,000 --> 00:00:02,000\nFirst track\n", encoding="utf-8")
+        second.write_text("1\n00:00:03,000 --> 00:00:04,000\n第二条轨道\n", encoding="utf-8")
+        self.media = self.folder / "样例 空格.mkv"
+        subprocess.run([
+            self.ffmpeg, "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "color=size=32x32:duration=5",
+            "-itsoffset", "2", "-f", "lavfi", "-i", "sine=duration=2",
+            "-i", str(first), "-i", str(second),
+            "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map", "3:s",
+            "-c:v", "mpeg4", "-c:a", "pcm_s16le", "-c:s", "srt", str(self.media),
+        ], check=True)
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(subextract.ROOT / "subextract.py"), *map(str, args)],
+            env={**os.environ, "PYTHONUTF8": "1"}, capture_output=True,
+            encoding="utf-8", timeout=30,
+        )
+
+    def test_extract_selected_subtitle_and_refuse_overwrite(self):
+        listing = self.cli("probe", self.media)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn("3  subtitle  subrip", listing.stdout)
+        for suffix, expected in [("srt", "00:00:03,000"), ("txt", "第二条轨道")]:
+            with self.subTest(suffix=suffix):
+                target = self.folder / f"字幕.{suffix}"
+                args = ("extract", self.media, "--mode", "text", "--stream", 3, "-o", target)
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                content = target.read_text(encoding="utf-8")
+                self.assertIn(expected, content)
+                self.assertIn("第二条轨道", content)
+                self.assertNotIn("First track", content)
+                self.assertEqual(self.cli(*args).returncode, 1)
+                self.assertEqual(target.read_text(encoding="utf-8"), content)
+
+    def test_extract_audio_preserves_two_second_delay(self):
+        wav, duration = subextract.extract_audio(self.media, {"index": 1}, self.folder)
+        self.assertAlmostEqual(duration, 4, delta=0.05)
+        with wave.open(str(wav), "rb") as samples:
+            self.assertEqual(samples.getframerate(), 16000)
+            self.assertEqual(samples.getnchannels(), 1)
+            self.assertFalse(any(samples.readframes(31500)))
+            self.assertTrue(any(samples.readframes(1000)))
+
+
+if __name__ == "__main__":
+    unittest.main()

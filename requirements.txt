@@ -1,0 +1,6 @@
+faster-whisper==1.2.1
+ctranslate2==4.6.0
+av==16.0.1
+pysubs2==1.8.0
+# CTranslate2 4.6.0 on Windows imports pkg_resources at startup.
+setuptools==80.9.0
