@@ -23,3 +23,6 @@ output/
 *.srt
 /*.txt
 !/requirements*.txt
+build/
+dist/
+*.spec

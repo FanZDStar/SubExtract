@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 
 import subextract
@@ -87,6 +88,35 @@ class MediaTest(unittest.TestCase):
         result = self.cli("extract", self.media, "--model-dir", self.folder / "missing", "-o", target)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(target.read_text(encoding="utf-8").strip(), "First track")
+
+    def test_empty_text_tracks_fall_back_to_audio(self):
+        import pysubs2
+        from argparse import Namespace
+
+        target = self.folder / "fallback.srt"
+        args = Namespace(mode="auto", stream=None, output=target, model_dir=self.folder,
+                         denoise=True)
+        info = subextract.probe(self.media)
+        transcript = pysubs2.SSAFile()
+        transcript.append(pysubs2.SSAEvent(start=2000, end=3000, text="语音"))
+        with patch("pysubs2.load", side_effect=lambda *a, **kw: pysubs2.SSAFile()), \
+                patch("subextract.validate_model"), \
+                patch("subextract.transcribe", return_value=transcript) as asr:
+            subextract.process(args, self.media, info["streams"], info["format"])
+        asr.assert_called_once()
+        self.assertIn("语音", target.read_text(encoding="utf-8"))
+
+    def test_auto_device_falls_back_but_forced_cuda_fails(self):
+        from argparse import Namespace
+
+        args = Namespace(device="auto")
+        with patch("subextract.prepare_cuda", side_effect=OSError("missing CUDA")), \
+                patch("subextract.recognize") as recognize:
+            subextract.transcribe("audio.wav", 3, self.folder, args)
+            recognize.assert_called_once_with("audio.wav", 3, self.folder, args, "cpu")
+            args.device = "cuda"
+            with self.assertRaises(subextract.UserError):
+                subextract.transcribe("audio.wav", 3, self.folder, args)
 
 
 if __name__ == "__main__":
