@@ -4,7 +4,12 @@ SubExtract 在 Windows 本地提取字幕或转写音轨，支持 NVIDIA GPU 和
 
 ## 使用 Windows 目录包
 
-保留整个 `dist/SubExtract/` 文件夹。双击其中的 `SubExtract.exe`，选择视频和输出位置，再按终端提示选择转写选项。也可以把单个视频拖到 EXE 上。直接回车使用默认值，交互模式默认 small，命令行默认 base。输出文件请使用新名称。
+完整解压基础包后，保持 `SubExtract.exe`、`_internal`、`models`、`tools` 在同一目录。需要 NVIDIA 加速时将配套的 GPU 附加包解压到相同位置，确保 `gpu` 目录与 EXE 同级。基础包默认使用 CPU。
+
+1. 双击 `SubExtract.exe` 选择媒体，或将单个文件拖到 EXE 上。选择新文件名，SRT 带时间，TXT 为纯文本。重名时重新选取。
+2. 查看检测到的字幕和音轨数量。有文本字幕和音轨时，回车优先提取字幕，输入 `a` 可改为听写。多音轨转写时按编号选择。
+3. 需要转写时，回车使用通用模式，或选中文计算机课、英文课、自定义。计算机课预设同时开启中文、降噪与计算机术语。自定义模式可独立调整这些选项。交互默认 small，命令行默认 base。
+4. 等待“已导出”并查看前三条预览。按 `1` 打开文件，`2` 打开目录，`3` 继续处理，直接回车退出。进度按已返回的片段估算，最后一次进度可能低于 100%。
 
 程序优先提取可转换的独立文本字幕（SRT、ASS、SSA、mov_text、WebVTT）。默认轨为空或转换失败时继续尝试其他文本轨，全部不可用时自动选音轨转写。图片字幕和画面硬字幕只能通过配音生成听写稿。ASS 转 SRT 会损失样式。
 
@@ -34,6 +39,8 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install pyinstaller==6.16.0
 .\build.ps1
 ```
+
+默认输出到 `dist/SubExtract/`。已有旧包时可用 `.\build.ps1 -DistDir dist/interactive` 构建到新目录。打包脚本生成完整目录，ZIP 需另行按组件制作。参见[第五轮交互与发布检查](doc/video_subtitle_feasibility_5.md)。
 
 ## 源码命令
 
@@ -73,4 +80,4 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-参阅 [第一轮技术审阅](doc/video_subtitle_feasibility_1.md)、[第二轮中文识别实测](doc/video_subtitle_feasibility_2.md) 和 [中文协作指南](agent.md)。个人录音与输出建议统一存放在已忽略的 `output/` 目录。
+参阅 [第一轮技术审阅](doc/video_subtitle_feasibility_1.md)、[第二轮中文识别实测](doc/video_subtitle_feasibility_2.md)、[第四轮分发与体积分析](doc/video_subtitle_feasibility_4.md) 和 [中文协作指南](AGENTS.md)。个人录音与输出建议统一存放在已忽略的 `output/` 目录。

@@ -1,11 +1,12 @@
+param([string]$DistDir = 'dist')
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $python = '.\.venv\Scripts\python.exe'
-$package = 'dist\SubExtract'
+$package = Join-Path $DistDir 'SubExtract'
 if (Test-Path -LiteralPath $package) {
-    throw 'Move the previous dist\SubExtract directory before rebuilding.'
+    throw "Existing package: $package. Choose another -DistDir."
 }
-& $python -m PyInstaller --onedir --console --name SubExtract --noupx --clean --log-level WARN --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime --copy-metadata tqdm --copy-metadata huggingface-hub --copy-metadata tokenizers --exclude-module nvidia subextract.py
+& $python -m PyInstaller --distpath $DistDir --onedir --console --name SubExtract --noupx --log-level WARN --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime --copy-metadata tqdm --copy-metadata huggingface-hub --copy-metadata tokenizers --exclude-module nvidia subextract.py
 if ($LASTEXITCODE) { throw 'PyInstaller failed' }
 foreach ($folder in @('gpu','models\base','models\small','tools\ffmpeg\bin')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $package $folder) | Out-Null

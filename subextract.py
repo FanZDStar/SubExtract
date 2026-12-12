@@ -1,6 +1,7 @@
 """Extract text subtitles or transcribe local media on CUDA or CPU."""
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -117,6 +118,7 @@ def validate_model(model_dir):
         raise UserError(f"本地模型不完整：{model_dir}，缺失或为空：{', '.join(missing)}。")
 
 
+@functools.lru_cache(maxsize=1)
 def prepare_cuda():
     if sys.platform != "win32":
         return
@@ -128,11 +130,14 @@ def prepare_cuda():
         nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
         folders = [nvidia / name / "bin" for name in ("cublas", "cuda_runtime", "cudnn")]
     paths = [str(folder) for folder in folders if folder.is_dir()]
-    if paths:
-        os.environ["PATH"] = os.pathsep.join([*paths, os.environ.get("PATH", "")])
+    current = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join(paths + [p for p in current if p not in paths])
     for name in ("cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll", "cudnn_ops64_9.dll"):
         try:
-            ctypes.WinDLL(name, winmode=0)
+            local = next((folder / name for folder in folders if (folder / name).is_file()), None)
+            if FROZEN and not local:
+                raise UserError(f"GPU 组件缺少 {name}。")
+            ctypes.WinDLL(str(local or name))
         except OSError as error:
             raise UserError(f"无法加载 {name}，请检查 GPU 运行库。") from error
 
@@ -140,6 +145,8 @@ def prepare_cuda():
 def transcribe(wav, duration, model_dir, args):
     os.environ["HF_HUB_OFFLINE"] = "1"
     device = args.device
+    if device == "auto" and FROZEN and not (ROOT / "gpu").is_dir():
+        device = "cpu"
     if device != "cpu":
         try:
             prepare_cuda()
@@ -181,11 +188,13 @@ def recognize(wav, duration, model_dir, args, device):
     )
     print(f"转写语言：{'分段检测' if mixed else info.language}", file=sys.stderr, flush=True)
     subtitles = pysubs2.SSAFile()
-    next_update = 30
+    next_update = 0
     for segment in segments:
         if segment.end >= next_update:
-            print(f"已转写至 {segment.end:.0f} 秒，音频共 {duration:.0f} 秒", file=sys.stderr, flush=True)
-            next_update = segment.end + 30
+            percent = min(99, int(100 * segment.end / duration))
+            print(f"转写进度约 {percent}%  ·  {segment.end:.0f} / {duration:.0f} 秒",
+                  file=sys.stderr, flush=True)
+            next_update = segment.end + max(5, duration / 25)
         start = round(max(0, segment.start) * 1000)
         end = round(min(duration, segment.end) * 1000)
         text = segment.text.strip()
@@ -225,7 +234,40 @@ def save_subtitles(subtitles, target):
             os.link(staging, target)
 
 
-def process(args, source, streams, media_format):
+def ask(prompt, choices, default):
+    while True:
+        value = input(prompt).strip().lower() or default
+        if value in choices:
+            return value
+        print("可选输入：" + " / ".join(choices) + "，回车使用默认值。")
+
+
+def configure_audio(args):
+    print("\n选择转写方式（回车选 1）")
+    print("  1  通用 · 自动识别语言，保留原声")
+    print("  2  中文计算机课 · 中文、降噪、计算机术语")
+    print("  3  英文课 · 英文、保留原声")
+    print("  4  自定义 · 语言、模型、降噪、术语")
+    preset = ask("请选择 [1-4]：", ("1", "2", "3", "4"), "1")
+    args.model = "small" if (ROOT / "models/small/model.bin").is_file() else "base"
+    if preset == "2":
+        args.language = "zh"
+        args.denoise = args.cs_terms = True
+    elif preset == "3":
+        args.language = "en"
+    elif preset == "4":
+        language = ask("语言 [auto] / zh / en / mixed：", ("auto", "zh", "en", "mixed"), "auto")
+        args.language = None if language == "auto" else language
+        args.model = ask(f"模型 base / small [{args.model}]：", ("base", "small"), args.model)
+        args.denoise = ask("减轻持续背景噪声？[y/N] ", ("y", "n"), "n") == "y"
+        args.cs_terms = ask("加入计算机术语？[y/N] ", ("y", "n"), "n") == "y"
+    if preset != "1":
+        args.hotwords = input("补充术语或人名（可留空）：").strip() or None
+    print(f"模型 {args.model} · 语言 {args.language or '自动'} · 降噪{'开' if args.denoise else '关'}"
+          f" · 计算机术语{'开' if args.cs_terms else '关'}")
+
+
+def process(args, source, streams, media_format, *, interactive=False):
     import pysubs2
 
     target = args.output.resolve()
@@ -236,6 +278,14 @@ def process(args, source, streams, media_format):
     if not target.parent.is_dir():
         raise UserError(f"输出目录不存在：{target.parent}")
     candidates = [s for s in streams if args.stream is None or s["index"] == args.stream]
+    if interactive:
+        text_count = sum(eligible(s, "subtitle") for s in streams)
+        audio_count = sum(eligible(s, "audio") for s in streams)
+        print(f"\n{source.name}  ·  {text_count} 条文本字幕  ·  {audio_count} 条音轨")
+        print(f"保存位置：{target}")
+        if text_count and audio_count:
+            if ask("回车直接提取已有字幕，输入 a 改用音频转写 [t/a]：", ("t", "a"), "t") == "a":
+                args.mode = "asr"
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".subextract-") as work:
         folder = Path(work)
         subtitles = None
@@ -262,6 +312,16 @@ def process(args, source, streams, media_format):
                 raise UserError("没有可用的文本字幕，请检查轨道或使用 --mode asr。")
         if not subtitles:
             stream = choose_stream(streams, "audio", args.stream)
+            if interactive:
+                audio = [s for s in streams if eligible(s, "audio")]
+                if len(audio) > 1:
+                    for track in audio:
+                        tags = track.get("tags", {})
+                        print(f"音轨 {track['index']}  {tags.get('language', '-')}  {tags.get('title', '')}")
+                    selected = ask(f"音轨编号 [{stream['index']}]：",
+                                   [str(s["index"]) for s in audio], str(stream["index"]))
+                    stream = choose_stream(streams, "audio", int(selected))
+                configure_audio(args)
             print(f"从音轨 {stream['index']} 生成字幕", file=sys.stderr, flush=True)
             model_dir = (args.model_dir or ROOT / "models" / args.model).resolve()
             validate_model(model_dir)
@@ -275,10 +335,14 @@ def process(args, source, streams, media_format):
             wav, duration = extract_audio(source, stream, folder, args.denoise)
             subtitles = transcribe(wav, duration, model_dir, args)
             elapsed = time.perf_counter() - started
-            print(f"音频 {duration:.1f} 秒，处理耗时 {elapsed:.1f} 秒，RTF {elapsed/duration:.3f}",
+            print(f"转写完成 · 音频 {duration:.1f} 秒，处理耗时 {elapsed:.1f} 秒，RTF {elapsed/duration:.3f}",
                   file=sys.stderr)
         save_subtitles(subtitles, target)
     print(f"已导出 {len(subtitles)} 条字幕：{target}")
+    if interactive:
+        print("\n内容预览")
+        for event in subtitles.events[:3]:
+            print("  " + event.plaintext.replace("\n", " ")[:100])
 
 
 def positive_int(value):
@@ -288,7 +352,7 @@ def positive_int(value):
     return number
 
 
-def main(argv=None):
+def main(argv=None, *, interactive=False):
     parser = argparse.ArgumentParser(description="本地字幕提取与 GPU / CPU 转写")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("probe", help="列出媒体轨道")
@@ -323,7 +387,7 @@ def main(argv=None):
                     f"{tags.get('language', '-')}  {tags.get('title', '-')}"
                 )
         else:
-            process(args, source, streams, info.get("format", {}))
+            process(args, source, streams, info.get("format", {}), interactive=interactive)
     except KeyboardInterrupt:
         print("已取消。", file=sys.stderr)
         return 130
@@ -336,44 +400,61 @@ def main(argv=None):
     return 0
 
 
-def launch():
-    if not FROZEN or (len(sys.argv) > 1 and not (len(sys.argv) == 2 and Path(sys.argv[1]).is_file())):
-        return main()
+def select_files(source):
     from tkinter import Tk, filedialog
 
     root = Tk()
     root.withdraw()
     try:
-        source = sys.argv[1] if len(sys.argv) == 2 else filedialog.askopenfilename(
+        source = source or filedialog.askopenfilename(
             title="选择视频或音频", parent=root)
         if not source:
-            return 0
-        target = filedialog.asksaveasfilename(
-            title="另存字幕（请使用新文件名）", parent=root,
-            initialdir=str(Path(source).parent), initialfile=Path(source).stem + ".srt",
-            defaultextension=".srt", filetypes=[("字幕", "*.srt"), ("纯文本", "*.txt")])
-        if not target:
-            return 0
+            return None
+        from tkinter import messagebox
+        while True:
+            target = filedialog.asksaveasfilename(
+                title="另存字幕（请使用新文件名）", parent=root, confirmoverwrite=False,
+                initialdir=str(Path(source).parent), initialfile=Path(source).stem + ".srt",
+                defaultextension=".srt", filetypes=[("字幕", "*.srt"), ("纯文本", "*.txt")])
+            if not target:
+                return None
+            if not Path(target).exists() and Path(target).suffix.lower() in {".srt", ".txt"}:
+                return source, target
+            messagebox.showwarning("请换一个文件名", "请使用尚未存在的 .srt 或 .txt 文件名。", parent=root)
     finally:
         root.destroy()
-    options = ["extract", source, "-o", target]
-    print("优先导出文本字幕。以下选项只影响音频转写，直接回车使用默认值。")
-    language = input("语言 [自动] / zh / en / mixed：").strip()
-    if language:
-        options.extend(["--language", language])
-    if input("使用 small 模型提高识别质量？[Y/n] ").lower() != "n":
-        options.extend(["--model", "small"])
-    if input("减轻持续背景噪声？[y/N] ").lower() == "y":
-        options.append("--denoise")
-    if input("加入计算机术语提示？[y/N] ").lower() == "y":
-        options.append("--cs-terms")
-    terms = input("课程术语或人名（可留空）：").strip()
-    if terms:
-        options.extend(["--hotwords", terms])
-    result = main(options)
-    input("按回车关闭窗口。")
-    return result
+
+
+def launch():
+    dropped = len(sys.argv) == 2 and Path(sys.argv[1]).is_file()
+    if not FROZEN or (len(sys.argv) > 1 and not dropped):
+        return main()
+    source = sys.argv[1] if dropped else None
+    print("SubExtract  |  本地字幕提取与语音转写\n请选择媒体文件和字幕保存位置。")
+    while True:
+        files = select_files(source)
+        if not files:
+            return 0
+        source, target = files
+        result = main(["extract", source, "-o", target], interactive=True)
+        if result == 0:
+            while True:
+                action = ask("\n1 打开字幕  2 打开文件夹  3 处理下一个  回车退出：", ("1", "2", "3", "q"), "q")
+                if action == "q":
+                    return 0
+                if action == "3":
+                    break
+                try:
+                    os.startfile(target if action == "1" else str(Path(target).parent))
+                except OSError as error:
+                    print(f"打开失败：{error}")
+        elif ask("1 重新选择文件  回车退出：", ("1", "q"), "q") == "q":
+            return result
+        source = None
 
 
 if __name__ == "__main__":
-    raise SystemExit(launch())
+    try:
+        raise SystemExit(launch())
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit(130)
