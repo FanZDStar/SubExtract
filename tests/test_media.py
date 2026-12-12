@@ -71,6 +71,23 @@ class MediaTest(unittest.TestCase):
             self.assertFalse(any(samples.readframes(31500)))
             self.assertTrue(any(samples.readframes(1000)))
 
+    def test_auto_honors_explicit_audio_track_and_rejects_empty_model(self):
+        model = self.folder / "incomplete"
+        model.mkdir()
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (model / name).touch()
+        target = self.folder / "result.txt"
+        result = self.cli("extract", self.media, "--stream", 1, "--model-dir", model, "-o", target)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("model.bin", result.stderr)
+        self.assertFalse(target.exists())
+
+    def test_auto_prefers_text_even_without_model(self):
+        target = self.folder / "default.txt"
+        result = self.cli("extract", self.media, "--model-dir", self.folder / "missing", "-o", target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8").strip(), "First track")
+
 
 if __name__ == "__main__":
     unittest.main()

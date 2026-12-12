@@ -7,3 +7,19 @@ output/
 .work/
 .subextract-*/
 *.part
+# 本地录音、视频与转写稿
+*.mp3
+*.m4a
+*.wav
+*.aac
+*.flac
+*.ogg
+*.opus
+*.wma
+*.mkv
+*.mp4
+*.mov
+*.webm
+*.srt
+/*.txt
+!/requirements*.txt
